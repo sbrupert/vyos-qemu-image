@@ -1,0 +1,10 @@
+# QEMU (with Cloud-Init) ISO image
+
+image_format = "iso"
+
+packages = [
+  # QEMU Guest Agent for KVM based platforms.
+  "qemu-guest-agent",
+  # Cloud-init for auto install + template creation support.
+  "cloud-init",
+]
