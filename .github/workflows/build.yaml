@@ -1,0 +1,229 @@
+---
+name: Build VyOS ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_commit:
+        description: "Optional vyos/vyos-build commit SHA override"
+        required: false
+        type: string
+      release_suffix:
+        description: "Optional release suffix, e.g. r2"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  VYOS_BUILD_REPO: https://github.com/vyos/vyos-build.git
+  BUILD_BY: srupert@sbrtech.xyz
+  ARCHITECTURE: amd64
+  BUILD_FLAVOR: qemu
+
+jobs:
+  build:
+    name: Build and publish VyOS ISO
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream commit
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${{ github.event.inputs.upstream_commit }}" ]]; then
+            upstream_commit="${{ github.event.inputs.upstream_commit }}"
+          else
+            upstream_commit="$(tr -d '[:space:]' < VYOS_BUILD_COMMIT)"
+          fi
+
+          if [[ ! "$upstream_commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid upstream commit SHA: $upstream_commit"
+            exit 1
+          fi
+
+          upstream_short="${upstream_commit:0:12}"
+
+          if [[ -n "${{ github.event.inputs.release_suffix }}" ]]; then
+            release_suffix="-${{ github.event.inputs.release_suffix }}"
+          else
+            release_suffix=""
+          fi
+
+          tag_name="vyos-${BUILD_FLAVOR}-${upstream_short}${release_suffix}"
+
+          echo "upstream_commit=$upstream_commit" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=$upstream_short" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$tag_name" >> "$GITHUB_OUTPUT"
+
+      - name: Clone pinned vyos-build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone "$VYOS_BUILD_REPO" vyos-build
+          cd vyos-build
+          git checkout "${{ steps.vars.outputs.upstream_commit }}"
+
+      - name: Apply overlay files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -d overlays ]]; then
+            echo "Missing overlays directory"
+            exit 1
+          fi
+
+          cp -a overlays/. vyos-build/
+
+          echo "Applied overlay files:"
+          find overlays -type f | sort
+
+      - name: Verify build flavor exists
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Available build flavors:"
+          find vyos-build/data/build-flavors -maxdepth 1 -type f -printf '%f\n' | sort
+
+          if ! find vyos-build/data/build-flavors -maxdepth 1 -type f -name "${BUILD_FLAVOR}.*" | grep -q .; then
+            echo "Build flavor '${BUILD_FLAVOR}' was not found in vyos-build/data/build-flavors"
+            exit 1
+          fi
+
+      - name: Build VyOS Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+          VYOS_BUILD_DIR="${GITHUB_WORKSPACE}/vyos-build"
+          test -d "${VYOS_BUILD_DIR}/docker"
+          docker build \
+            -t vyos-builder \
+            "${VYOS_BUILD_DIR}/docker"
+
+      - name: Build VyOS ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VYOS_BUILD_DIR="${GITHUB_WORKSPACE}/vyos-build"
+
+          echo "Runner workspace: ${GITHUB_WORKSPACE}"
+          echo "VyOS build dir: ${VYOS_BUILD_DIR}"
+
+          test -d "${VYOS_BUILD_DIR}"
+          test -f "${VYOS_BUILD_DIR}/build-vyos-image"
+
+          docker run --rm --privileged \
+            --mount "type=bind,src=${VYOS_BUILD_DIR},target=/vyos" \
+            -w /vyos \
+            vyos-builder \
+            bash -lc '
+              set -euo pipefail
+
+              echo "Inside builder container:"
+              pwd
+              ls -la
+              test -f ./build-vyos-image
+
+              sudo ./build-vyos-image \
+                --architecture '"${ARCHITECTURE}"' \
+                --build-by "'"${BUILD_BY}"'" \
+                '"${BUILD_FLAVOR}"'
+            '
+
+      - name: Locate ISO and prepare release files
+        id: artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release
+
+          BUILD_DIR="${GITHUB_WORKSPACE}/vyos-build/build"
+
+          echo "Searching for final VyOS ISO in ${BUILD_DIR}"
+
+          mapfile -t vyos_iso_files < <(
+            find "${BUILD_DIR}" \
+              -maxdepth 1 \
+              -type f \
+              -name "vyos-999.*-${BUILD_FLAVOR}-${ARCHITECTURE}.iso" \
+              -print | sort
+          )
+
+          if [[ "${#vyos_iso_files[@]}" -ne 1 ]]; then
+            echo "Expected exactly one final vyos-999 ISO, found ${#vyos_iso_files[@]}:"
+            printf '%s\n' "${vyos_iso_files[@]:-}"
+            echo
+            echo "Top-level build files:"
+            find "${BUILD_DIR}" -maxdepth 1 -type f -print | sort || true
+            echo
+            echo "All ISO-looking files:"
+            find "${BUILD_DIR}" -type f -name "*.iso" -print | sort || true
+            exit 1
+          fi
+
+          final_iso="${vyos_iso_files[0]}"
+          final_iso_basename="$(basename "${final_iso}")"
+
+          cp "${final_iso}" "release/${final_iso_basename}"
+
+          (
+            cd release
+            sha256sum "${final_iso_basename}" > SHA256SUMS
+          )
+
+          cat > release/BUILD_INFO.txt <<EOF
+          VyOS custom image built for QEMU cloud environments.
+          Contains the qemu-guest-agent and cloud-init.
+
+          Upstream repository: ${VYOS_BUILD_REPO}
+          Upstream commit: ${{ steps.vars.outputs.upstream_commit }}
+          Build flavor: ${BUILD_FLAVOR}
+          Architecture: ${ARCHITECTURE}
+          Build by: ${BUILD_BY}
+          Final ISO: ${final_iso_basename}
+          GitHub repository: ${{ github.repository }}
+          GitHub workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EOF
+
+          echo "iso_path=release/${final_iso_basename}" >> "$GITHUB_OUTPUT"
+
+          echo "Prepared release files:"
+          ls -lh release
+
+      - name: Verify release files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ls -lh release
+          test -f release/BUILD_INFO.txt
+          test -f release/SHA256SUMS
+          test "$(find release -maxdepth 1 -type f -name 'vyos-999.*-qemu-amd64.iso' | wc -l)" -eq 1
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag_name="${{ steps.vars.outputs.tag_name }}"
+
+          gh release create "$tag_name" \
+            release/*.iso \
+            release/SHA256SUMS \
+            release/BUILD_INFO.txt \
+            --title "$tag_name" \
+            --notes-file release/BUILD_INFO.txt
