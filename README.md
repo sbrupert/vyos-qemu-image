@@ -66,6 +66,34 @@ ISO file itself keeps the final filename produced by `vyos-build`, such as:
 vyos-999.<build-version>-qemu-amd64.iso
 ```
 
+## Upstream Package Repository Limitations
+
+This project pins the upstream `vyos-build` source commit, but it does not pin
+the state of the public VyOS rolling package repository.
+
+That means older commits may stop building if the upstream package repository no
+longer contains the exact binary packages expected by that commit. This is most
+noticeable with VyOS kernel packages. For example, a pinned `vyos-build` commit
+may expect a package such as:
+
+```text
+linux-image-6.18.33-vyos
+```
+
+If the rolling repository has since moved on to a newer kernel package, such as
+`linux-image-6.18.34-vyos`, and the older package has been removed or
+superseded, the ISO build will fail during package installation.
+
+In practice, this repository can only reliably build images from upstream
+`vyos-build` commits that match packages currently available in the VyOS rolling
+repository. If a previously pinned commit fails because a package can no longer
+be found, update `VYOS_BUILD_COMMIT` to a newer known-good upstream commit and
+rebuild.
+
+The commit pin still helps keep the build source and overlay behavior explicit,
+but it should not be treated as a complete, long-term reproducibility guarantee
+unless the matching package repository is also mirrored or snapshotted.
+
 ## Build Flavor
 
 The custom build flavor is defined in
@@ -77,6 +105,7 @@ image_format = "iso"
 packages = [
   "qemu-guest-agent",
   "cloud-init",
+  "cloud-guest-utils",
 ]
 ```
 
