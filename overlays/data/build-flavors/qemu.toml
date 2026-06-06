@@ -7,4 +7,6 @@ packages = [
   "qemu-guest-agent",
   # Cloud-init for auto install + template creation support.
   "cloud-init",
+  # Provides growpart so cloud-init can expand the root partition on first boot.
+  "cloud-guest-utils",
 ]
